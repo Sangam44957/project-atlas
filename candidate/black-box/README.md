@@ -1,5 +1,11 @@
-# Engineering Black Box (Level 2 Workspace)
+# Engineering Black Box
 
-This directory is reserved for **Level 2 — The Black Box & Efficiency Challenge**.
+Read the [ATLAS-6R shift handover](handover.md) for current limits, corrections to the seven shift records, relevant files and next steps.
 
-Once Level 2 unlocks (after passing `npm run validate -- --level 1`), open `assessment/level-02/TASK.md` and inspect `assessment/level-02/shift-records/`. Save your structured handover (`handover.json`, `handover.md`, Python lookup script, `store.js`, SQLite, etc.) in this folder.
+Update `handover.md` directly. Cite the original record and the source, scenario or trace that supports each correction. Keep pending work separate from verified results.
+
+The dashboard preview and the CLI read the same file through [store.js](store.js). To find a topic from the repository root, run
+
+```sh
+node --input-type=module -e "import { queryEntries } from './candidate/black-box/store.js'; console.log((await queryEntries('GRIPPER_SLIP_FAULT')).entries)"
+```
