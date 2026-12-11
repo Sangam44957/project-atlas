@@ -10,3 +10,6 @@ candidate/experiments/baseline_metrics.json
 .env
 __pycache__/
 *.pyc
+.venv/
+candidate/vision/test.mp4
+candidate/vision/out/test-mp4*/

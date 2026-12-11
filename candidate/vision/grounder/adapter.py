@@ -1,6 +1,7 @@
 """Convert an object description to visual hints off the frame-processing thread."""
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -98,11 +99,18 @@ class VisionGrounder:
     def __init__(self, env_file: Path = ENV_FILE):
         config = {**dotenv_values(env_file), **os.environ}
         self._key = (config.get("VISION_API_KEY") or "").strip()
-        self._url = (config.get("VISION_API_URL") or "").strip()
+        raw_url = (config.get("VISION_API_URL") or "").strip()
+        # Normalise: always end with /chat/completions so the user can set
+        # either the base URL or the full path without doubling the suffix.
+        if raw_url and not raw_url.endswith("/chat/completions"):
+            raw_url = raw_url.rstrip("/") + "/chat/completions"
+        self._url = raw_url
         self._model = (config.get("VISION_MODEL") or "").strip()
         self._mock = not self._key or (config.get("MOCK") or "").strip().lower() == "true"
         if not self._mock and not (self._url and self._model):
             raise ValueError("Live grounding requires VISION_API_URL and VISION_MODEL")
+        if not self._mock:
+            print(f"[grounder] endpoint: {self._url}  model: {self._model}", flush=True)
 
         self._condition = threading.Condition()
         self._description = ""
@@ -137,21 +145,39 @@ class VisionGrounder:
         with self._condition:
             return self._result
 
-    async def _live_hints(self, description: str) -> Hints:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                self._url,
-                headers={"Authorization": f"Bearer {self._key}"},
-                json={
-                    "model": self._model,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": description},
-                    ],
-                },
-            )
-            response.raise_for_status()
-            return _parse_hints(response.json()["choices"][0]["message"]["content"])
+    async def _live_hints(self, description: str, frame_b64: str | None = None) -> Hints:
+        """POST to the chat completions endpoint with optional base64 image."""
+        if frame_b64:
+            user_content = [
+                {"type": "text", "text": description},
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{frame_b64}"}},
+            ]
+        else:
+            user_content = description
+        payload = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        # Retry with exponential backoff: 1 s, 2 s, 4 s
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(2 ** (attempt - 1))
+            try:
+                async with httpx.AsyncClient(timeout=10.0) as client:
+                    response = await client.post(
+                        self._url,
+                        headers={"Authorization": f"Bearer {self._key}"},
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    return _parse_hints(response.json()["choices"][0]["message"]["content"])
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                last_exc = exc
+        raise last_exc  # type: ignore[misc]
 
     def _worker(self) -> None:
         while True:
@@ -177,11 +203,21 @@ class VisionGrounder:
                 error = "Grounding API connection failed"
             except (KeyError, IndexError, TypeError, ValueError):
                 error = "Grounding API returned invalid hints"
+            except Exception as exc:  # 502 / unexpected upstream errors — never crash the loop
+                error = f"Grounding API error: {type(exc).__name__}"
 
             with self._condition:
                 self._in_flight = False
                 if generation == self._generation and not self._closed:
-                    self._result = GroundingResult(description, source, hints, time.monotonic(), error)
+                    # On failure keep the previous good hints so the frame loop
+                    # can continue with the last known grounding (fallback).
+                    prev_hints = self._result.hints if self._result else None
+                    self._result = GroundingResult(
+                        description, source,
+                        hints if hints is not None else prev_hints,
+                        time.monotonic(),
+                        error,
+                    )
 
     def close(self) -> None:
         """Stop accepting work and join the worker outside the frame loop."""
